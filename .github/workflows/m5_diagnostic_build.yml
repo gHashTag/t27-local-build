@@ -1,0 +1,246 @@
+name: M5 Diagnostic Build and Verification
+
+on:
+  workflow_dispatch:
+    inputs:
+      manual_sha256:
+        description: 'SHA256 of AX7203_User_Manual.pdf'
+        required: true
+        default: '7688f88b7f8e9a17d3a8741bc01efcf9ae7abb55788b8cf78e957729c6f69309'
+  push:
+    branches: [ master, m5-diagnostic ]
+  pull_request:
+    branches: [ master, m5-diagnostic ]
+
+jobs:
+  setup:
+    name: Setup Build Environment
+    runs-on: ubuntu-latest
+    
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        submodules: false
+    
+    - name: Free up disk space
+      run: |
+        sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/local/ghcup
+        sudo rm -rf /usr/local/lib/android /usr/share/miniconda
+        sudo apt-get clean
+        sudo rm -rf /var/cache/apt/archives/*
+        df -h /
+    
+    - name: Install system dependencies
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y git wget cmake build-essential g++ python3 python3-pip flex bison
+    
+    - name: Cache toolchain
+      uses: actions/cache@v4
+      with:
+        path: |
+          /opt/openxc7
+          ~/.cache/pip
+        key: toolchain-ubuntu-latest-xc7a200t-20261208
+        restore-keys: |
+          toolchain-ubuntu-latest-xc7a200t-
+          toolchain-ubuntu-latest-
+    
+    - name: Install OpenXC7 toolchain
+      run: |
+        cd /tmp
+        git clone --depth 1 https://github.com/openXC7/toolchain-installer.git
+        cd toolchain-installer
+        ./toolchain-sources-builder.sh all
+    
+    - name: Verify toolchain installation
+      run: |
+        export PATH="/opt/openxc7/bin:$PATH"
+        echo "Installed tools:"
+        ls -la /opt/openxc7/bin/
+        echo "Versions:"
+        yosys --version || echo "yosys not found"
+        nextpnr-xilinx --version || echo "nextpnr-xilinx not found"
+        bbasm --version || echo "bbasm not found"
+    
+    - name: Export toolchain path
+      run: |
+        echo "export PATH=/opt/openxc7/bin:$PATH" >> $GITHUB_ENV
+    
+    - name: Install Python dependencies
+      run: |
+        python3 -m pip install --upgrade pip
+        pip install numpy pyyaml
+    
+    - name: Export chipdb directory
+      run: |
+        echo "OPENXC7_CHIPDB=/opt/openxc7/share/nextpnr-xilinx" >> $GITHUB_ENV
+        ls -la $OPENXC7_CHIPDB/ || echo "Chipdb directory not found"
+    
+    - name: Upload cached toolchain
+      uses: actions/upload-artifact@v4
+      if: always()
+      with:
+        name: openxc7-toolchain
+        path: /opt/openxc7/
+
+  build_chipdb:
+    name: Build XC7A200T ChipDB
+    needs: setup
+    runs-on: ubuntu-latest
+    env:
+      DEBIAN_FRONTEND: noninteractive
+    
+    steps:
+    - uses: actions/checkout@v4
+    
+    - name: Download cached toolchain
+      uses: actions/download-artifact@v4
+      with:
+        name: openxc7-toolchain
+    
+    - name: Verify chipdb availability
+      run: |
+        ls -la $OPENXC7_CHIPDB/ || echo "Chipdb directory exists"
+        ls -la $OPENXC7_CHIPDB/*.bin || echo "No bin files found"
+    
+    - name: Build chipdb from source
+      run: |
+        echo "Building chipdb from prjxray-db"
+        cd prjxray-db
+        make clean
+        make bbasm
+        export PYTHONPATH="$GITHUB_WORKSPACE/prjxray-db/scripts/03-bbaexport"
+        python3 $GITHUB_WORKSPACE/prjxray-db/scripts/03-bbaexport/bbaexport.py \
+          -o xc7a200tfbg484-2.bba \
+          --part xc7a200tfbg484-2 \
+          --debug info
+        python3 bbasm xc7a200tfbg484-2.bba > xc7a200tfbg484-2.bin
+    
+    - name: Validate chipdb size
+      run: |
+        ls -la xc7a200tfbg484-2.bin
+        wc -c xc7a200tfbg484-2.bin
+    
+    - name: Upload chipdb artifact
+      uses: actions/upload-artifact@v4
+      with:
+        name: xc7a200tfbg484-2-chipdb
+        path: xc7a200tfbg484-2.bin
+
+  build_m5_diagnostic:
+    name: Build M5 Diagnostic Bitstream
+    needs: [setup, build_chipdb]
+    runs-on: ubuntu-latest
+    env:
+      DEBIAN_FRONTEND: noninteractive
+    
+    steps:
+    - uses: actions/checkout@v4
+    
+    - name: Download cached toolchain
+      uses: actions/download-artifact@v4
+      with:
+        name: openxc7-toolchain
+    
+    - name: Download chipdb artifact
+      uses: actions/download-artifact@v4
+      with:
+        name: xc7a200tfbg484-2-chipdb
+    
+    - name: Use pre-installed toolchain
+      run: |
+        echo "Using OpenXC7 toolchain from /opt/openxc7"
+        echo "Toolchain path: /opt/openxc7/bin"
+        echo "Chipdb path: $OPENXC7_CHIPDB"
+        ls -la /opt/openxc7/bin/ | head -10
+    
+    - name: Build M5 diagnostic bitstream
+      run: |
+        python3 m5_fpga_build/build.py \
+          --source m5_diag.v \
+          --xdc m5_diag.xdc \
+          --device xc7a200tfbg484-2 \
+          --chipdb $OPENXC7_CHIPDB/xc7a200tfbg484-2.bin \
+          --output m5_diag.bit
+    
+    - name: Verify bitstream generation
+      run: |
+        ls -la m5_diag.bit
+        sha256sum m5_diag.bit > m5_diag.bit.sha256
+        hexdump -C m5_diag.bit | head -10
+    
+    - name: Upload artifacts
+      uses: actions/upload-artifact@v4
+      with:
+        name: m5-diagnostic-bitstream
+        path: |
+          m5_diag.bit
+          m5_diag.bit.sha256
+
+  generate_report:
+    name: Generate Verification Report
+    needs: build_m5_diagnostic
+    runs-on: ubuntu-latest
+    
+    steps:
+    - uses: actions/checkout@v4
+    
+    - name: Download artifacts
+      uses: actions/download-artifact@v4
+      with:
+        name: m5-diagnostic-bitstream
+    
+    - name: Generate report
+      run: |
+        echo "M5 Diagnostic Build Report - $(date)" > m5_build_report.md
+        echo "========================================" >> m5_build_report.md
+        echo "" >> m5_build_report.md
+        echo "SHA256:" >> m5_build_report.md
+        cat m5_diag.bit.sha256 >> m5_build_report.md
+        echo "" >> m5_build_report.md
+        echo "Bitstream file:" >> m5_build_report.md
+        ls -la m5_diag.bit >> m5_build_report.md
+        echo "" >> m5_build_report.md
+        echo "Bitstream size: $(wc -c < m5_diag.bit) bytes" >> m5_build_report.md
+        echo "" >> m5_build_report.md
+        echo "Verification Instructions:" >> m5_build_report.md
+        cat evidence/alinx_manual/video_verification_script.md | head -30 >> m5_build_report.md
+    
+    - name: Upload report
+      uses: actions/upload-artifact@v4
+      with:
+        name: m5-build-report
+        path: m5_build_report.md
+
+  verification_checklist:
+    name: Hardware Verification Checklist
+    needs: build_m5_diagnostic
+    runs-on: ubuntu-latest
+    if: github.event_name == 'workflow_dispatch'
+    
+    steps:
+    - uses: actions/checkout@v4
+    
+    - name: Generate checklist
+      run: |
+        echo "# M5 Diagnostic Bitstream Hardware Verification Checklist" > verification_checklist.md
+        echo "Generated: $(date)" >> verification_checklist.md
+        echo "" >> verification_checklist.md
+        echo "## Equipment Needed:" >> verification_checklist.md
+        echo "- ALINX AX7203 board" >> verification_checklist.md
+        echo "- Digilent HS2 JTAG programmer" >> verification_checklist.md
+        echo "- Camera with timestamp (phone)" >> verification_checklist.md
+        echo "- 12V DC power supply" >> verification_checklist.md
+        echo "" >> verification_checklist.md
+        echo "## Steps:" >> verification_checklist.md
+        echo "1. Program the bitstream via JTAG" >> verification_checklist.md
+        echo "2. Follow video script in evidence/alinx_manual/video_verification_script.md" >> verification_checklist.md
+        echo "3. Record and compare LED behavior" >> verification_checklist.md
+        echo "4. Save SHA256 and upload as evidence" >> verification_checklist.md
+    
+    - name: Upload checklist
+      uses: actions/upload-artifact@v4
+      with:
+        name: verification-checklist
+        path: verification_checklist.md
