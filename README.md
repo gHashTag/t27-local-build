@@ -2,6 +2,12 @@
 
 **t27-lamb-labs** is the Trinity-S-AI-DNA lab repository for **t27 / t27b** workflows: spec-first ternary language compilation, open-source FPGA synthesis, conformance testing, evidence, and developer experience.
 
+**Related repository:** `t27-local-build` (https://github.com/gHashTag/t27-local-build) — contains local build artifacts, DSH configuration, and hardware verification evidence for the local Mac setup.
+
+---
+
+Current release: `v0.2.0-open-source-fpga`
+
 The project separates three concerns:
 
 1. **`.t27` compiler (`t27c`)** — spec → Verilog / Zig / C codegen, bit-exact, with invariant laws (L0–L7).
